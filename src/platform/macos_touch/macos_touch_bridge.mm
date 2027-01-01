@@ -19,12 +19,15 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <mutex>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "macos_touch_bridge.h"
 
@@ -133,9 +136,149 @@ std::atomic<bool> g_touch_initialized {false};
 std::atomic<bool> g_scroll_stop {false};
 std::thread g_scroll_thread;
 
+// Cursor visibility (g_cursor_mutex). While native touch is driving the
+// pointer, the real macOS arrow follows every injected mouse event and sits
+// under the user's finger on the Mac side. Hide it on every display while
+// touches are active and bring it back a moment after the last touch.
+constexpr auto kCursorRestoreDelay = std::chrono::milliseconds(1200);
+std::mutex g_cursor_mutex;
+bool g_cursor_hidden = false;
+std::chrono::steady_clock::time_point g_cursor_restore_at {};
+std::vector<CGDirectDisplayID> g_cursor_hidden_displays;
+
 void reset_touch_state();
 void start_scroll_thread();
 void ensure_touch_initialized();
+void cursor_note_activity();
+void cursor_tick();
+void cursor_show_now();
+void cursor_refresh_displays();
+
+// ---------------------------------------------------------------- cursor hide
+
+/**
+ * Hide the system pointer on every display it can be on. Caller holds
+ * g_cursor_mutex. The hide count is per display, so remember exactly which
+ * displays were hidden and show the same set later.
+ */
+void cursor_hide_locked() {
+    if (g_cursor_hidden) {
+        return;
+    }
+    std::vector<CGDirectDisplayID> ids;
+    uint32_t count = 0;
+    CGDirectDisplayID active[16] = {};
+    if (CGGetActiveDisplayList(16, active, &count) != kCGErrorSuccess) {
+        count = 0;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (active[i] != 0) {
+            ids.push_back(active[i]);
+        }
+    }
+    if (ids.empty()) {
+        ids.push_back(CGMainDisplayID());
+    }
+    const CGDirectDisplayID vdisp =
+        static_cast<CGDirectDisplayID>(g_vdisp_id);
+    if (vdisp != 0 && std::find(ids.begin(), ids.end(), vdisp) == ids.end()) {
+        ids.push_back(vdisp);
+    }
+    for (const auto id : ids) {
+        CGDisplayHideCursor(id);
+    }
+    g_cursor_hidden_displays = std::move(ids);
+    g_cursor_hidden = true;
+}
+
+void cursor_show_locked() {
+    if (!g_cursor_hidden) {
+        return;
+    }
+    for (const auto id : g_cursor_hidden_displays) {
+        CGDisplayShowCursor(id);
+    }
+    g_cursor_hidden_displays.clear();
+    g_cursor_hidden = false;
+}
+
+/**
+ * Hide the cursor now (if not already) and push the restore deadline out.
+ * Called for every native-touch packet.
+ */
+void cursor_note_activity() {
+    std::lock_guard<std::mutex> lock(g_cursor_mutex);
+    g_cursor_restore_at =
+        std::chrono::steady_clock::now() + kCursorRestoreDelay;
+    cursor_hide_locked();
+}
+
+void cursor_show_now() {
+    std::lock_guard<std::mutex> lock(g_cursor_mutex);
+    cursor_show_locked();
+}
+
+/**
+ * The display set changed (virtual display created/destroyed) while the
+ * cursor is hidden: move the hide from the old set to the new one.
+ */
+void cursor_refresh_displays() {
+    std::lock_guard<std::mutex> lock(g_cursor_mutex);
+    if (!g_cursor_hidden) {
+        return;
+    }
+    cursor_show_locked();
+    cursor_hide_locked();
+}
+
+/**
+ * True while a finger is on the glass or a scroll gesture is still
+ * in flight. Lock order here: never hold g_cursor_mutex while taking these.
+ */
+bool touch_input_active() {
+    {
+        std::lock_guard<std::mutex> lock(g_scroll_mutex);
+        if (g_scroll_in_progress) {
+            return true;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_touch_mutex);
+        for (const auto &c : g_contacts) {
+            if (c.active) {
+                return true;
+            }
+        }
+        if (g_dragging || g_two_finger) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Runs on the scroll worker thread every frame (~8 ms). Restores the cursor
+ * once no touch is active and the grace delay has elapsed.
+ */
+void cursor_tick() {
+    {
+        std::lock_guard<std::mutex> lock(g_cursor_mutex);
+        if (!g_cursor_hidden) {
+            return;
+        }
+    }
+    if (touch_input_active()) {
+        std::lock_guard<std::mutex> lock(g_cursor_mutex);
+        g_cursor_restore_at =
+            std::chrono::steady_clock::now() + kCursorRestoreDelay;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_cursor_mutex);
+    if (g_cursor_hidden &&
+        std::chrono::steady_clock::now() >= g_cursor_restore_at) {
+        cursor_show_locked();
+    }
+}
 
 // ---------------------------------------------------------------- scroll
 
@@ -213,6 +356,7 @@ void post_scroll_event(double delta_y, double delta_x, int scroll_phase,
 void scroll_worker_loop() {
     while (!g_scroll_stop.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(kScrollFrame);
+        cursor_tick();
         double velocity_x = 0.0;
         double velocity_y = 0.0;
         {
@@ -268,6 +412,7 @@ void scroll_worker_loop() {
                                 : kCGMomentumScrollPhaseContinue));
                 first_coast_frame = false;
             }
+            cursor_note_activity();
             if (done) {
                 break;
             }
@@ -802,6 +947,7 @@ id objc_call0(id receiver, const char *selector) {
 
 void rd_macos_touch_init(void) {
     std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+    cursor_show_now();
     if (g_scroll_thread.joinable()) {
         g_scroll_stop.store(true, std::memory_order_relaxed);
         g_scroll_thread.join();
@@ -821,22 +967,26 @@ void rd_macos_touch_shutdown(void) {
         g_scroll_thread.join();
     }
     reset_touch_state();
+    cursor_show_now();
     g_touch_initialized.store(false, std::memory_order_release);
 }
 
 void rd_macos_touch_scroll(int32_t dx, int32_t dy) {
     ensure_touch_initialized();
+    cursor_note_activity();
     rd_macos_touch_scroll_impl(dx, dy);
 }
 
 void rd_macos_touch_scale(int32_t scale_delta_milli) {
     ensure_touch_initialized();
+    cursor_note_activity();
     rd_macos_touch_scale_impl(scale_delta_milli);
 }
 
 int32_t rd_macos_touch_contact(uint32_t contact_id, uint32_t event_type,
                                float norm_x, float norm_y, float pressure) {
     ensure_touch_initialized();
+    cursor_note_activity();
     return rd_macos_touch_contact_impl(contact_id, event_type, norm_x, norm_y,
                                        pressure);
 }
@@ -924,6 +1074,7 @@ uint32_t rd_macos_vdisp_create(uint32_t width, uint32_t height, uint32_t fps) {
     }
     NSLog(@"[rustdesk] virtual display created: id=%u %ux%u@%u", g_vdisp_id,
           width, height, fps);
+    cursor_refresh_displays();
     return g_vdisp_id;
 }
 
@@ -934,4 +1085,5 @@ void rd_macos_vdisp_destroy(void) {
         g_virtual_display = nil;  // ARC releases; WindowServer reconfigures.
         g_vdisp_id = 0;
     }
+    cursor_refresh_displays();
 }
