@@ -572,16 +572,27 @@ void rd_macos_touch_scale_impl(int32_t scale_delta_milli) {
 
 void post_mouse_event(CGEventType type, double x, double y,
                       int64_t click_state) {
-    CGEventRef event =
-        CGEventCreateMouseEvent(nullptr, type, CGPointMake(x, y),
-                                kCGMouseButtonLeft);
+    // A real event source plus an explicit click state on every event,
+    // ported from OpenDisplay's InputInjector: menu tracking treats
+    // sourceless/zero-click synthetic clicks as malformed (the menu
+    // opens but its tracking session breaks, leaving zombie menu
+    // windows), and an up without an honest click count makes
+    // AppKit/WebKit synthesize a click. click_state 0 is reserved for
+    // cancelled presses (a second finger turned the gesture into a
+    // scroll). Callers hold g_touch_mutex, so the lazy source init is
+    // race-free.
+    static CGEventSourceRef source = nullptr;
+    if (!source) {
+        source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    }
+    CGEventRef event = CGEventCreateMouseEvent(source, type,
+                                               CGPointMake(x, y),
+                                               kCGMouseButtonLeft);
     if (!event) {
         return;
     }
-    if (click_state > 1) {
-        CGEventSetIntegerValueField(event, kCGMouseEventClickState,
-                                    click_state);
-    }
+    CGEventSetIntegerValueField(event, kCGMouseEventClickState,
+                                click_state);
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);
 }
@@ -858,7 +869,10 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
     *slot = ContactSlot {};
 
     if (was_dragging) {
-        post_mouse_event(kCGEventLeftMouseUp, tap_x, tap_y, 0);
+        // A drag release pairs with the drag-start down (clickState 1),
+        // matching OpenDisplay's InputInjector; only a *cancelled* press
+        // (second finger landed, or a full reset) releases with 0.
+        post_mouse_event(kCGEventLeftMouseUp, tap_x, tap_y, 1);
         g_dragging = false;
         return -1;
     }
