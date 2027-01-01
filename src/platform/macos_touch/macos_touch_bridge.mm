@@ -31,6 +31,17 @@
 
 #include "macos_touch_bridge.h"
 
+extern "C" {
+// Private CoreGraphics Services (CGS) SPI, the same pair Deskflow/Synergy's
+// macOS backend relies on: the per-connection "SetsCursorInBackground"
+// property allows a background (non-frontmost) process to hide/show the
+// system pointer; CGDisplayHideCursor is otherwise ignored by WindowServer.
+typedef int CGSConnection;
+CGSConnection _CGSDefaultConnection(void);
+CGError CGSSetConnectionProperty(CGSConnection cid, CGSConnection target,
+                                 CFStringRef key, CFTypeRef value);
+}
+
 namespace {
 
 // ---------------------------------------------------------------- constants
@@ -157,6 +168,26 @@ void cursor_refresh_displays();
 // ---------------------------------------------------------------- cursor hide
 
 /**
+ * Let this background process hide/show the pointer. Without the property
+ * WindowServer only honours CGDisplayHideCursor for the frontmost app, so the
+ * cursor kept showing while another app was active on the Mac.
+ */
+void cursor_set_background_property() {
+    const CGSConnection conn = _CGSDefaultConnection();
+    if (conn == 0) {
+        return;
+    }
+    CFStringRef key = CFStringCreateWithCString(
+        kCFAllocatorDefault, "SetsCursorInBackground",
+        kCFStringEncodingMacRoman);
+    if (!key) {
+        return;
+    }
+    CGSSetConnectionProperty(conn, conn, key, kCFBooleanTrue);
+    CFRelease(key);
+}
+
+/**
  * Hide the system pointer on every display it can be on. Caller holds
  * g_cursor_mutex. The hide count is per display, so remember exactly which
  * displays were hidden and show the same set later.
@@ -165,6 +196,7 @@ void cursor_hide_locked() {
     if (g_cursor_hidden) {
         return;
     }
+    cursor_set_background_property();
     std::vector<CGDirectDisplayID> ids;
     uint32_t count = 0;
     CGDirectDisplayID active[16] = {};
@@ -187,6 +219,11 @@ void cursor_hide_locked() {
     for (const auto id : ids) {
         CGDisplayHideCursor(id);
     }
+    // Deskflow's OSXComputer::hideCursor() re-associates right after hiding
+    // ("appears to fix 'mouse randomly not hiding' bug"). Callers skip this
+    // path while a controller is in relative-mouse mode, which owns the
+    // association state.
+    CGAssociateMouseAndMouseCursorPosition(true);
     g_cursor_hidden_displays = std::move(ids);
     g_cursor_hidden = true;
 }
@@ -195,6 +232,7 @@ void cursor_show_locked() {
     if (!g_cursor_hidden) {
         return;
     }
+    cursor_set_background_property();
     for (const auto id : g_cursor_hidden_displays) {
         CGDisplayShowCursor(id);
     }
@@ -989,6 +1027,15 @@ int32_t rd_macos_touch_contact(uint32_t contact_id, uint32_t event_type,
     cursor_note_activity();
     return rd_macos_touch_contact_impl(contact_id, event_type, norm_x, norm_y,
                                        pressure);
+}
+
+/**
+ * Remote mouse input on the ordinary injection path (enigo): hide the system
+ * pointer while it is driving the cursor. The same idle timer restores it.
+ */
+void rd_macos_cursor_note_activity(void) {
+    ensure_touch_initialized();
+    cursor_note_activity();
 }
 
 uint32_t rd_macos_vdisp_create(uint32_t width, uint32_t height, uint32_t fps) {

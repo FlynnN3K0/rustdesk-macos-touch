@@ -41,6 +41,12 @@ pub fn touch_contact(
     }
 }
 
+/// Remote mouse input on the ordinary injection path (enigo): hide the
+/// system pointer while it is driving the cursor; the idle timer restores it.
+pub fn cursor_note_activity() {
+    unsafe { rd_macos_cursor_note_activity() };
+}
+
 /// Create (or replace) the CGVirtualDisplay; returns its CGDirectDisplayID,
 /// or 0 when unavailable or failed.
 pub fn vdisp_create(width: u32, height: u32, fps: u32) -> u32 {
@@ -64,6 +70,7 @@ extern "C" {
         norm_y: f32,
         pressure: f32,
     ) -> i32;
+    fn rd_macos_cursor_note_activity();
     fn rd_macos_vdisp_create(width: u32, height: u32, fps: u32) -> u32;
     fn rd_macos_vdisp_destroy();
 }

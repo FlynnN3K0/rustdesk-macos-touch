@@ -46,6 +46,12 @@ int32_t rd_macos_touch_contact(uint32_t contact_id, uint32_t event_type,
                                float norm_x, float norm_y, float pressure);
 
 /**
+ * Remote mouse input on the ordinary injection path: hide the system pointer
+ * while it is driving the cursor (restored by the same idle timer as touch).
+ */
+void rd_macos_cursor_note_activity(void);
+
+/**
  * Create (or replace) the CGVirtualDisplay at width x height @ fps.
  * @return The new CGDirectDisplayID, or 0 when unavailable or failed.
  */

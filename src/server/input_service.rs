@@ -1529,6 +1529,14 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     for key in to_release {
         en.key_up(key.clone());
     }
+    // Hide the local macOS pointer while remote mouse input (phone/tablet
+    // touch mode arrives here as ordinary mouse events too) is driving it.
+    // It comes back ~1.2 s after the last input. Skipped in relative-mouse
+    // mode, which owns the cursor association state itself.
+    #[cfg(target_os = "macos")]
+    if !is_relative_mouse_active(conn) {
+        crate::platform::macos_touch::cursor_note_activity();
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
