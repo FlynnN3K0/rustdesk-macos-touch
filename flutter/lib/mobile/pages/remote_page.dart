@@ -135,6 +135,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       gFFI.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      // Session option only exists after FFI.start; sync it so the "Show
+      // remote cursor" checkbox reflects (and this page paints by) its real
+      // value from the first frame on.
+      try {
+        ShowRemoteCursorState.find(widget.id).value = bind
+            .sessionGetToggleOptionSync(
+                sessionId: sessionId, arg: 'show-remote-cursor');
+      } catch (_) {}
     });
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();
@@ -829,6 +837,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       !gFFI.canvasModel.cursorEmbedded &&
       !gFFI.inputModel.relativeMouseMode.value;
 
+  // Native touch injects real touch events. The remote pointer arrow and the
+  // simulated mouse overlays are meaningless there: they sit under the fingers
+  // (causing mis-taps) and look like a stuck mouse, so never paint them.
+  bool get _nativeTouch => gFFI.inputModel.nativeTouchMode;
+
   // The key bar sits above the canvas, outside its gesture region: a touch on the bar must not
   // also reach the canvas recognizers, which would send it to the remote as a mouse event.
   // The cursor and the touch-mode virtual mouse stay above the bar, as they were inside the canvas
@@ -843,8 +856,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   (_showEdit || chatKeyboardRequested),
               showGestureHelp: _showGestureHelp);
         }),
-        if (showCursorPaint) CursorPaint(widget.id),
-        if (gFFI.ffiModel.touchMode)
+        // Mobile used to paint the remote cursor unconditionally, so the
+        // session's "Show remote cursor" toggle did nothing here. Honour it now
+        // (and always hide in native touch mode).
+        Obx(() {
+          // Read the RxBool first: GetX requires at least one tracked
+          // observable per Obx builder, and this also rebuilds the cursor as
+          // soon as the dialog toggles "Show remote cursor".
+          final showRemoteCursor =
+              ShowRemoteCursorState.find(widget.id).value;
+          if (!showCursorPaint || _nativeTouch || !showRemoteCursor) {
+            return const SizedBox.shrink();
+          }
+          return CursorPaint(widget.id);
+        }),
+        if (gFFI.ffiModel.touchMode && !_nativeTouch)
           FloatingMouse(
             ffi: gFFI,
           ),
@@ -894,7 +920,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           ];
           // Holding a virtual button while another finger drags needs both pointers in the canvas
           // recognizers (isSpecialHoldDragActive), so these stay inside the gesture region.
-          if (!gFFI.ffiModel.touchMode) {
+          if (!gFFI.ffiModel.touchMode && !_nativeTouch) {
             paints.add(FloatingMouseWidgets(
               ffi: gFFI,
             ));
