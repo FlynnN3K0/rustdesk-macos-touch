@@ -63,9 +63,6 @@ constexpr double kInitialReleaseThresholdMs = 45.0;
 constexpr size_t kMaxContacts = 8;
 const double kTapDeadZone = std::hypot(3.0, 3.0);  ///< Points, per the reference dead zone.
 constexpr double kTapMaxMs = 300.0;
-constexpr double kDoubleTapWindowMs = 250.0;
-constexpr double kDoubleTapDistance = 0.025;       ///< Normalized.
-constexpr double kDragThresholdNorm = 0.02;        ///< Normalized.
 constexpr double kMagnifySpeedDifference = 160.0;  ///< Pinch speed advantage, pt/s.
 
 // Carbon keycodes for the synthetic zoom steps.
@@ -533,6 +530,27 @@ void rd_macos_touch_scroll_impl(int32_t dx, int32_t dy) {
                       fresh ? kCGScrollPhaseBegan : kCGScrollPhaseChanged, 0);
 }
 
+/**
+ * MirrorTouch-style passthrough scroll for the contact router's two-finger
+ * pan: post this packet's wheel event immediately at 1:1, with no velocity
+ * estimation and no coasting after the fingers lift. The friction engine
+ * above stays for the legacy rd_macos_touch_scroll ABI; velocities are
+ * deliberately left at zero here so the worker never coasts.
+ */
+void rd_macos_touch_scroll_direct(int32_t dx, int32_t dy) {
+    const double delta_x = static_cast<double>(dx);
+    const double delta_y = static_cast<double>(dy);
+    if (delta_x == 0.0 && delta_y == 0.0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_scroll_mutex);
+    const bool fresh = !g_scroll_in_progress;
+    g_scroll_in_progress = true;
+    g_last_input_time = std::chrono::steady_clock::now();
+    post_scroll_event(delta_y, delta_x,
+                      fresh ? kCGScrollPhaseBegan : kCGScrollPhaseChanged, 0);
+}
+
 // ---------------------------------------------------------------- scale
 
 void post_cmd_zoom(bool zoom_in) {
@@ -720,7 +738,7 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
         slot->norm_y = norm_y;
         slot->down_time = now;
         if (active_before >= 1) {
-            // A second finger landing cancels an in-progress drag.
+            // A second finger landing cancels the in-progress press.
             if (g_dragging) {
                 post_mouse_event(kCGEventLeftMouseUp, g_drag_x, g_drag_y, 0);
                 g_dragging = false;
@@ -749,6 +767,18 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
                 g_tf_prev_sep = std::hypot(a->x - b->x, a->y - b->y);
                 g_tf_time = now;
             }
+        } else {
+            // MirrorTouch semantics: the contact IS the button. The press
+            // lands immediately at the touch point (clickState 1); moves
+            // become drags, the release pairs with this down, and a second
+            // finger cancels it with 0. Nothing gates the press behind a
+            // drag threshold any more -- that gating made it feel like a
+            // classifier decided whether a touch counted, instead of the
+            // finger being the button.
+            g_dragging = true;
+            g_drag_x = x;
+            g_drag_y = y;
+            post_mouse_event(kCGEventLeftMouseDown, x, y, 1);
         }
         return -1;
     }
@@ -823,27 +853,18 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
                 if (whole_x != 0 || whole_y != 0) {
                     g_pan_carry_x -= whole_x;
                     g_pan_carry_y -= whole_y;
-                    rd_macos_touch_scroll_impl(whole_x, whole_y);
+                    rd_macos_touch_scroll_direct(whole_x, whole_y);
                 }
             }
             return -1;
         }
 
-        if (count_active() == 1) {
+        if (count_active() == 1 && g_dragging) {
             // ---- one-finger drag ----
-            const double moved_norm =
-                std::hypot((slot->x - slot->origin_x) / width,
-                           (slot->y - slot->origin_y) / height);
-            if (!g_dragging) {
-                if (moved_norm > kDragThresholdNorm) {
-                    g_dragging = true;
-                    post_mouse_event(kCGEventLeftMouseDown, slot->x, slot->y,
-                                     1);
-                }
-            } else {
-                post_mouse_event(kCGEventLeftMouseDragged, slot->x, slot->y,
-                                 0);
-            }
+            // The press already landed on contact; every move is a drag.
+            // A real touchscreen has no drag threshold, and neither do we:
+            // micro-jitter drags are exactly what the finger expects.
+            post_mouse_event(kCGEventLeftMouseDragged, slot->x, slot->y, 0);
             g_drag_x = slot->x;
             g_drag_y = slot->y;
         }
@@ -869,12 +890,12 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
     *slot = ContactSlot {};
 
     if (was_dragging) {
-        // A drag release pairs with the drag-start down (clickState 1),
-        // matching OpenDisplay's InputInjector; only a *cancelled* press
-        // (second finger landed, or a full reset) releases with 0.
+        // The release pairs with the press that landed on contact
+        // (clickState 1), matching OpenDisplay's InputInjector; only a
+        // *cancelled* press (second finger landed, or a full reset) had
+        // already released with 0.
         post_mouse_event(kCGEventLeftMouseUp, tap_x, tap_y, 1);
         g_dragging = false;
-        return -1;
     }
     if (g_two_finger) {
         // Leaving a two-finger sequence; the mode lock resets with it.
@@ -888,18 +909,12 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
         return -1;
     }
 
-    // ---- tap: click, then report whether it landed on a text field ----
-    const double gap_ms = g_has_prev_tap
-        ? std::chrono::duration<double, std::milli>(now - g_prev_tap_time)
-              .count()
-        : -1.0;
-    const bool is_double =
-        g_has_prev_tap && gap_ms >= 0.0 && gap_ms <= kDoubleTapWindowMs &&
-        std::hypot(tap_norm_x - g_prev_tap_x, tap_norm_y - g_prev_tap_y) <=
-            kDoubleTapDistance;
-    const int64_t click_state = is_double ? 2 : 1;
-    post_mouse_event(kCGEventLeftMouseDown, tap_x, tap_y, click_state);
-    post_mouse_event(kCGEventLeftMouseUp, tap_x, tap_y, click_state);
+    // ---- tap-like release ----
+    // The click itself already happened: press on contact, release here --
+    // that is the MirrorTouch model, and the system counts double clicks
+    // from the real-time down/up pairs (no synthetic clickState 2 any
+    // more). The only job left is the soft-keyboard flag: report whether
+    // the tap landed on a text field.
     g_has_prev_tap = true;
     g_prev_tap_x = tap_norm_x;
     g_prev_tap_y = tap_norm_y;

@@ -21,7 +21,9 @@ void rd_macos_touch_init(void);
 void rd_macos_touch_shutdown(void);
 
 /**
- * Feed one smooth-scroll delta in pixels (two-finger pan path).
+ * Feed one smooth-scroll delta in pixels through the inertia engine
+ * (legacy PanUpdate path; the contact router's two-finger pan uses an
+ * internal 1:1 passthrough instead).
  * Positive dy scrolls down, positive dx scrolls right.
  */
 void rd_macos_touch_scroll(int32_t dx, int32_t dy);
@@ -34,6 +36,13 @@ void rd_macos_touch_scale(int32_t scale_delta_milli);
 
 /**
  * One multi-touch contact sample.
+ *
+ * Contact semantics follow OpenDisplay's InputInjector: a down event
+ * presses the button immediately at the contact point, moves drag it,
+ * the matching up releases it, and a second finger landing cancels the
+ * press (released with click state 0) and turns the gesture into a
+ * scroll. A quick release reports the text-field focus flag below.
+ *
  * @param contact_id Stable contact identifier from the client.
  * @param event_type 0=down, 1=move, 2=up, 3=cancel (release every contact).
  * @param norm_x Normalized [0,1] x inside the active display.
