@@ -61,6 +61,7 @@ constexpr double kVelocityAlpha = 0.55;
 constexpr double kInitialReleaseThresholdMs = 45.0;
 
 constexpr size_t kMaxContacts = 8;
+constexpr double kPressMoveThreshold = 8.0;         ///< Points; arms a deferred press.
 const double kTapDeadZone = std::hypot(3.0, 3.0);  ///< Points, per the reference dead zone.
 constexpr double kTapMaxMs = 300.0;
 constexpr double kMagnifySpeedDifference = 160.0;  ///< Pinch speed advantage, pt/s.
@@ -80,6 +81,7 @@ struct ContactSlot {
     double y = 0.0;
     double norm_x = 0.0;    ///< Normalized [0,1], for the double-tap distance.
     double norm_y = 0.0;
+    bool press_armed = false;  ///< Deferred press armed but not yet landed.
     std::chrono::steady_clock::time_point down_time {};
 };
 
@@ -783,19 +785,22 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
                 g_tf_prev_by = b->y;
                 g_tf_prev_sep = std::hypot(a->x - b->x, a->y - b->y);
                 g_tf_time = now;
+                // Keep the system cursor under the pair: the two-finger
+                // gesture never presses anymore, and coordinate-less
+                // scroll events hit whatever is under the cursor.
+                CGWarpMouseCursorPosition(
+                    CGPointMake((a->x + b->x) / 2.0,
+                                (a->y + b->y) / 2.0));
             }
         } else {
-            // MirrorTouch semantics: the contact IS the button. The press
-            // lands immediately at the touch point (clickState 1); moves
-            // become drags, the release pairs with this down, and a second
-            // finger cancels it with 0. Nothing gates the press behind a
-            // drag threshold any more -- that gating made it feel like a
-            // classifier decided whether a touch counted, instead of the
-            // finger being the button.
-            g_dragging = true;
-            g_drag_x = x;
-            g_drag_y = y;
-            post_mouse_event(kCGEventLeftMouseDown, x, y, 1);
+            // Deferred press: the contact arms the press but does not land
+            // it yet. A second finger landing within the window then cancels
+            // with no down/up pair at all -- a landed press plus the cancel
+            // up(0) read as a click in Chromium, so every two-finger
+            // gesture used to click the page under the first finger. A
+            // single finger lands the press on its first committed move;
+            // a tap synthesizes the click pair at release.
+            slot->press_armed = true;
         }
         return -1;
     }
@@ -815,6 +820,10 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
                 g_gesture_mode = 0;
                 return -1;
             }
+            // Keep the cursor under the pair before any scroll packet.
+            CGWarpMouseCursorPosition(
+                CGPointMake((a->x + b->x) / 2.0,
+                            (a->y + b->y) / 2.0));
             // Average centroid displacement and separation change of the pair.
             const double dx =
                 ((a->x - g_tf_prev_ax) + (b->x - g_tf_prev_bx)) / 2.0;
@@ -884,6 +893,20 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
             post_mouse_event(kCGEventLeftMouseDragged, slot->x, slot->y, 0);
             g_drag_x = slot->x;
             g_drag_y = slot->y;
+        } else if (count_active() == 1 && slot->press_armed) {
+            // ---- deferred press ----
+            // The press lands on the first committed move; below the
+            // threshold the finger is still a candidate two-finger partner.
+            const double moved =
+                std::hypot(slot->x - slot->origin_x,
+                           slot->y - slot->origin_y);
+            if (moved >= kPressMoveThreshold) {
+                post_mouse_event(kCGEventLeftMouseDown, slot->x, slot->y, 1);
+                slot->press_armed = false;
+                g_dragging = true;
+                g_drag_x = slot->x;
+                g_drag_y = slot->y;
+            }
         }
         return -1;
     }
@@ -904,6 +927,7 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
     const double tap_y = slot->y;
     const double tap_norm_x = slot->norm_x;
     const double tap_norm_y = slot->norm_y;
+    const bool was_armed = slot->press_armed;
     *slot = ContactSlot {};
 
     if (was_dragging) {
@@ -927,11 +951,15 @@ int32_t rd_macos_touch_contact_impl(uint32_t contact_id, uint32_t event_type,
     }
 
     // ---- tap-like release ----
-    // The click itself already happened: press on contact, release here --
-    // that is the MirrorTouch model, and the system counts double clicks
-    // from the real-time down/up pairs (no synthetic clickState 2 any
-    // more). The only job left is the soft-keyboard flag: report whether
-    // the tap landed on a text field.
+    // With the deferred press a tap never landed a press; synthesize the
+    // click pair here so taps keep clicking, and the system counts double
+    // clicks from the real-time down/up pairs (no synthetic clickState 2
+    // any more). The soft-keyboard flag still reports whether the tap
+    // landed on a text field.
+    if (was_armed) {
+        post_mouse_event(kCGEventLeftMouseDown, tap_x, tap_y, 1);
+        post_mouse_event(kCGEventLeftMouseUp, tap_x, tap_y, 1);
+    }
     g_has_prev_tap = true;
     g_prev_tap_x = tap_norm_x;
     g_prev_tap_y = tap_norm_y;
