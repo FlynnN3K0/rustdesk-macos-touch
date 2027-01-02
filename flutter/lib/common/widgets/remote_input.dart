@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -92,6 +93,15 @@ class _RawTouchGestureDetectorRegionState
   int _cacheLongPressPositionTs = 0;
   double _mouseScrollIntegral = 0; // mouse scroll speed controller
   double _scale = 1;
+
+  // Touchpad-style press intent: a single finger landing does NOT press
+  // immediately. If a second finger arrives within the window the gesture
+  // becomes a two-finger scroll and no button event is ever sent (no stray
+  // click). When the window expires the left button goes down as before.
+  Timer? _pressIntentTimer;
+  bool _strayPressHeld = false;
+  Offset _pressIntentPosition = Offset.zero;
+  static const Duration _kPressIntentWindow = Duration(milliseconds: 120);
 
   // Workaround tap down event when two fingers are used to scale(mobile)
   TapDownDetails? _lastTapDownDetails;
@@ -388,7 +398,7 @@ class _RawTouchGestureDetectorRegionState
       }
       // In relative mouse mode, skip mouse down - only send movement via sendMobileRelativeMouseMove
       if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('down', MouseButtons.left);
+        _schedulePressIntent(d.localPosition);
       }
       await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
     } else {
@@ -433,7 +443,19 @@ class _RawTouchGestureDetectorRegionState
     if (handleTouch) {
       // In relative mouse mode, skip mouse up - matches the skipped mouse down in onOneFingerPanStart
       if (!inputModel.relativeMouseMode.value) {
-        await inputModel.sendMouse('up', MouseButtons.left);
+        final pressPending = _pressIntentTimer != null;
+        _cancelPressIntent();
+        if (pressPending) {
+          // Lifted inside the intent window: this was a tap. Deliver the
+          // click the deferred press never sent.
+          await ffi.cursorModel
+              .move(_pressIntentPosition.dx, _pressIntentPosition.dy);
+          await inputModel.sendMouse('down', MouseButtons.left);
+          await inputModel.sendMouse('up', MouseButtons.left);
+        } else if (_strayPressHeld) {
+          await inputModel.sendMouse('up', MouseButtons.left);
+          _strayPressHeld = false;
+        }
       }
     }
   }
@@ -442,15 +464,45 @@ class _RawTouchGestureDetectorRegionState
   // or rejected by the gesture arena. Without this, the flag can remain
   // stuck in the "started" state and cause issues such as the Magic Mouse
   // double-click problem on iPad with magic mouse.
-  onOneFingerPanCancel() {
+  onOneFingerPanCancel() async {
     _touchModePanStarted = false;
+    _cancelPressIntent();
+    if (_strayPressHeld) {
+      _strayPressHeld = false;
+      await inputModel.sendMouse('up', MouseButtons.left);
+    }
+  }
+
+  void _schedulePressIntent(Offset pos) {
+    _pressIntentTimer?.cancel();
+    _pressIntentPosition = pos;
+    _pressIntentTimer = Timer(_kPressIntentWindow, () async {
+      _pressIntentTimer = null;
+      if (_touchModePanStarted && !isSpecialHoldDragActive) {
+        _strayPressHeld = true;
+        await inputModel.sendMouse('down', MouseButtons.left);
+      }
+    });
+  }
+
+  void _cancelPressIntent() {
+    _pressIntentTimer?.cancel();
+    _pressIntentTimer = null;
   }
 
   // scale + pan event
-  onTwoFingerScaleStart(ScaleStartDetails d) {
+  onTwoFingerScaleStart(ScaleStartDetails d) async {
     _lastTapDownDetails = null;
     if (isNotTouchBasedDevice()) {
       return;
+    }
+    // Second finger arrived: cancel the pending one-finger press so a
+    // two-finger gesture never leaves a stray click behind (touchpad
+    // style: two fingers scroll, no button events).
+    _cancelPressIntent();
+    if (_strayPressHeld && !isSpecialHoldDragActive) {
+      _strayPressHeld = false;
+      await inputModel.sendMouse('up', MouseButtons.left);
     }
     if (isSpecialHoldDragActive) {
       // Initialize the last focal point to calculate deltas manually.
@@ -488,6 +540,22 @@ class _RawTouchGestureDetectorRegionState
       }
     } else {
       // mobile
+      final isPinch = (d.scale - _scale).abs() > 0.004;
+      if (!isPinch && handleTouch && ffi.canvasModel.scale <= 1.001) {
+        // Touchpad style: at a 1:1 canvas a two-finger swipe scrolls the
+        // remote (wheel events) instead of panning an already-fitted
+        // canvas. Pinch (scale change) or a zoomed canvas keeps pan+zoom.
+        _mouseScrollIntegral += d.focalPointDelta.dy / 4;
+        if (_mouseScrollIntegral > 1) {
+          inputModel.scroll(1);
+          _mouseScrollIntegral = 0;
+        } else if (_mouseScrollIntegral < -1) {
+          inputModel.scroll(-1);
+          _mouseScrollIntegral = 0;
+        }
+        _scale = d.scale;
+        return;
+      }
       ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
       _scale = d.scale;
       ffi.canvasModel.panX(d.focalPointDelta.dx);

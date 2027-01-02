@@ -39,6 +39,11 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
 
   var _currentState = GestureState.none;
   Timer? _debounceTimer;
+  // Post-end state reset lives on its own timer (rustdesk#16241): gesture
+  // transitions cancel `_debounceTimer` only, so the pending reset can no
+  // longer be swallowed, which used to stick `_currentState` and misroute
+  // the next gesture.
+  Timer? _resetTimer;
 
   void _init() {
     debugPrint("CustomTouchGestureRecognizer init");
@@ -114,8 +119,10 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
         default:
           break;
       }
-      _debounceTimer = Timer(Duration(milliseconds: 200), () {
+      _resetTimer?.cancel();
+      _resetTimer = Timer(Duration(milliseconds: 200), () {
         _currentState = GestureState.none;
+        _resetTimer = null;
       });
     };
   }
@@ -174,6 +181,8 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
   @override
   void rejectGesture(int pointer) {
     super.rejectGesture(pointer);
+    _resetTimer?.cancel();
+    _resetTimer = null;
     switch (_currentState) {
       case GestureState.oneFingerPan:
         if (onOneFingerPanCancel != null) {
