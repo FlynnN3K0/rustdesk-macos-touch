@@ -615,6 +615,23 @@ void post_mouse_event(CGEventType type, double x, double y,
     CFRelease(event);
 }
 
+// Release a press made on the enigo mouse path without synthesizing a
+// click. The contact router never saw this press (enigo posted it), so
+// there is no contact slot to release: post the mouse up at the current
+// cursor position with click state 0 — the button goes up, but
+// AppKit/WebKit do not read the release as a click (OpenDisplay's
+// "cancelled" phase).
+void rd_macos_touch_release_cancelled_impl(void) {
+    std::lock_guard<std::mutex> lock(g_touch_mutex);
+    CGPoint loc = CGPointZero;
+    CGEventRef cur = CGEventCreate(nullptr);
+    if (cur) {
+        loc = CGEventGetLocation(cur);
+        CFRelease(cur);
+    }
+    post_mouse_event(kCGEventLeftMouseUp, loc.x, loc.y, 0);
+}
+
 /**
  * True when the element under (x, y) is a text input field. Resolved through
  * the system-wide accessibility element, KbAuto-style: the role of the hit
@@ -1065,6 +1082,16 @@ int32_t rd_macos_touch_contact(uint32_t contact_id, uint32_t event_type,
 void rd_macos_cursor_note_activity(void) {
     ensure_touch_initialized();
     cursor_note_activity();
+}
+
+/**
+ * Release a press made on the ordinary (enigo) mouse path without
+ * synthesizing a click (click state 0), at the current cursor position.
+ */
+void rd_macos_touch_release_cancelled(void) {
+    ensure_touch_initialized();
+    cursor_note_activity();
+    rd_macos_touch_release_cancelled_impl();
 }
 
 uint32_t rd_macos_vdisp_create(uint32_t width, uint32_t height, uint32_t fps) {

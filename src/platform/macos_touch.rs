@@ -41,6 +41,14 @@ pub fn touch_contact(
     }
 }
 
+/// Release a press made on the enigo mouse path without synthesizing a
+/// click: the bridge posts the release with click state 0 at the current
+/// cursor position. Sent when a second finger turns an in-progress
+/// one-finger press into a two-finger gesture.
+pub fn touch_release_cancelled() {
+    unsafe { rd_macos_touch_release_cancelled() };
+}
+
 /// Remote mouse input on the ordinary injection path (enigo): hide the
 /// system pointer while it is driving the cursor; the idle timer restores it.
 pub fn cursor_note_activity() {
@@ -70,6 +78,7 @@ extern "C" {
         norm_y: f32,
         pressure: f32,
     ) -> i32;
+    fn rd_macos_touch_release_cancelled();
     fn rd_macos_cursor_note_activity();
     fn rd_macos_vdisp_create(width: u32, height: u32, fps: u32) -> u32;
     fn rd_macos_vdisp_destroy();

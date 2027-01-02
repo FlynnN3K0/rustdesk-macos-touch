@@ -103,6 +103,22 @@ class _RawTouchGestureDetectorRegionState
   Offset _pressIntentPosition = Offset.zero;
   static const Duration _kPressIntentWindow = Duration(milliseconds: 120);
 
+  // Touchdown-level touch tracking, independent of the gesture arena's
+  // movement gates: a second finger landing cancels the pending press the
+  // moment it touches down (OpenDisplay TouchGestures.pointerDown
+  // semantics), even if it never moves. Without this, a second finger
+  // that lands after the 120ms press window but before its first movement
+  // event leaves a stray down behind, and the release that follows reads
+  // as a click on the peer.
+  final Set<int> _liveTouchPointers = <int>{};
+
+  // Verbose touch-path logging for logcat diagnosis (kept in release
+  // builds). Grep '[TouchDiag]' in `adb logcat`.
+  static const bool _kTouchDiag = true;
+  void _td(String msg) {
+    if (_kTouchDiag) debugPrint('[TouchDiag] $msg');
+  }
+
   // Workaround tap down event when two fingers are used to scale(mobile)
   TapDownDetails? _lastTapDownDetails;
 
@@ -129,10 +145,50 @@ class _RawTouchGestureDetectorRegionState
 
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      child: widget.child,
-      gestures: makeGestures(context),
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: _onTrackedPointerDown,
+      onPointerUp: _onTrackedPointerUp,
+      onPointerCancel: _onTrackedPointerUp,
+      child: RawGestureDetector(
+        child: widget.child,
+        gestures: makeGestures(context),
+      ),
     );
+  }
+
+  // Touchdown-level pointer tracking (see _liveTouchPointers): the gesture
+  // arena only reports a second finger once it moves, which is too late to
+  // cancel a press-intent timer reliably.
+  void _onTrackedPointerDown(PointerEvent e) {
+    if (!kTouchBasedDeviceKinds.contains(e.kind)) return;
+    _liveTouchPointers.add(e.pointer);
+    if (_liveTouchPointers.length == 2) {
+      _onSecondTouchDown();
+    }
+  }
+
+  void _onTrackedPointerUp(PointerEvent e) {
+    _liveTouchPointers.remove(e.pointer);
+  }
+
+  // Second finger touchdown — OpenDisplay TouchGestures.pointerDown:
+  // whatever press the first finger started is no longer a tap/drag
+  // intent. Cancel the pending press, and release an already-held stray
+  // press with a click-suppressed up so the two-finger gesture stays
+  // click-free. Also clears the tap-down cache like onTwoFingerScaleStart
+  // does, covering the stale-state path where that callback never fires.
+  Future<void> _onSecondTouchDown() async {
+    _lastTapDownDetails = null;
+    final hadPending = _pressIntentTimer != null;
+    _cancelPressIntent();
+    if (_strayPressHeld && !isSpecialHoldDragActive) {
+      _strayPressHeld = false;
+      _td('second-touch: stray press -> up_cancel');
+      await inputModel.sendMouse('up_cancel', MouseButtons.left);
+    } else {
+      _td('second-touch: pending=$hadPending stray=$_strayPressHeld');
+    }
   }
 
   bool isNotTouchBasedDevice() {
@@ -177,7 +233,9 @@ class _RawTouchGestureDetectorRegionState
           await ffi.cursorModel.move(d.localPosition.dx, d.localPosition.dy);
       if (isMoved) {
         // If pan already handled 'down', don't send it again.
-        if (lastTapDownDetails != null && !_touchModePanStarted) {
+        final sendDown = lastTapDownDetails != null && !_touchModePanStarted;
+        _td('tap up: downSent=$sendDown panStarted=$_touchModePanStarted');
+        if (sendDown) {
           await inputModel.tapDown(MouseButtons.left);
         }
         await inputModel.tapUp(MouseButtons.left);
@@ -448,11 +506,13 @@ class _RawTouchGestureDetectorRegionState
         if (pressPending) {
           // Lifted inside the intent window: this was a tap. Deliver the
           // click the deferred press never sent.
+          _td('tap delivered on lift (pressPending)');
           await ffi.cursorModel
               .move(_pressIntentPosition.dx, _pressIntentPosition.dy);
           await inputModel.sendMouse('down', MouseButtons.left);
           await inputModel.sendMouse('up', MouseButtons.left);
         } else if (_strayPressHeld) {
+          _td('stray press released on lift (up)');
           await inputModel.sendMouse('up', MouseButtons.left);
           _strayPressHeld = false;
         }
@@ -468,6 +528,7 @@ class _RawTouchGestureDetectorRegionState
     _touchModePanStarted = false;
     _cancelPressIntent();
     if (_strayPressHeld) {
+      _td('pan cancel: stray press released (up)');
       _strayPressHeld = false;
       await inputModel.sendMouse('up', MouseButtons.left);
     }
@@ -476,16 +537,22 @@ class _RawTouchGestureDetectorRegionState
   void _schedulePressIntent(Offset pos) {
     _pressIntentTimer?.cancel();
     _pressIntentPosition = pos;
+    _td('press intent scheduled (${_kPressIntentWindow.inMilliseconds}ms)');
     _pressIntentTimer = Timer(_kPressIntentWindow, () async {
       _pressIntentTimer = null;
       if (_touchModePanStarted && !isSpecialHoldDragActive) {
         _strayPressHeld = true;
+        _td('press intent expired: down sent');
         await inputModel.sendMouse('down', MouseButtons.left);
+      } else {
+        _td(
+            'press intent expired: suppressed (panStarted=$_touchModePanStarted special=$isSpecialHoldDragActive)');
       }
     });
   }
 
   void _cancelPressIntent() {
+    _td('press intent cancelled');
     _pressIntentTimer?.cancel();
     _pressIntentTimer = null;
   }
@@ -498,11 +565,14 @@ class _RawTouchGestureDetectorRegionState
     }
     // Second finger arrived: cancel the pending one-finger press so a
     // two-finger gesture never leaves a stray click behind (touchpad
-    // style: two fingers scroll, no button events).
+    // style: two fingers scroll, no button events). The Listener's
+    // touchdown-level _onSecondTouchDown usually gets here first; this
+    // is the movement-gated backup.
+    _td('two-finger start: pending=${_pressIntentTimer != null} stray=$_strayPressHeld');
     _cancelPressIntent();
     if (_strayPressHeld && !isSpecialHoldDragActive) {
       _strayPressHeld = false;
-      await inputModel.sendMouse('up', MouseButtons.left);
+      await inputModel.sendMouse('up_cancel', MouseButtons.left);
     }
     if (isSpecialHoldDragActive) {
       // Initialize the last focal point to calculate deltas manually.
@@ -567,6 +637,11 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
+    // A two-finger gesture ending resets the one-finger pan flag: it is
+    // only set by onOneFingerPanStart, and leaving it stuck true after a
+    // scroll makes the next single tap skip its mouse down (onTapUp
+    // checks !_touchModePanStarted), swallowing the click.
+    _touchModePanStarted = false;
     if ((isDesktop || isWebDesktop)) {
       if (widget.isCamera) return;
       await bind.sessionSendPointer(
@@ -579,8 +654,14 @@ class _RawTouchGestureDetectorRegionState
       // No idea why we need to set the view style to "" here.
       // bind.sessionSetViewStyle(sessionId: sessionId, value: "");
     }
-    if (!isSpecialHoldDragActive) {
-      await inputModel.sendMouse('up', MouseButtons.left);
+    if (!isSpecialHoldDragActive && _strayPressHeld) {
+      // Safety net: with touchdown-level cancellation in place a press
+      // should never still be held here. If one is (every release path
+      // missed), release it with up_cancel — the old unconditional plain
+      // 'up' read as a click on the peer.
+      _strayPressHeld = false;
+      _td('two-finger end: stray press -> up_cancel');
+      await inputModel.sendMouse('up_cancel', MouseButtons.left);
     }
   }
 

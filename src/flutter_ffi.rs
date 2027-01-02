@@ -2071,6 +2071,7 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
             mask = match _type.as_str() {
                 "down" => MOUSE_TYPE_DOWN,
                 "up" => MOUSE_TYPE_UP,
+                "up_cancel" => MOUSE_TYPE_UP_CANCEL,
                 "wheel" => MOUSE_TYPE_WHEEL,
                 "trackpad" => MOUSE_TYPE_TRACKPAD,
                 "move_relative" => MOUSE_TYPE_MOVE_RELATIVE,

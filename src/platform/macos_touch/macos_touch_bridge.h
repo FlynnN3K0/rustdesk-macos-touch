@@ -55,6 +55,16 @@ int32_t rd_macos_touch_contact(uint32_t contact_id, uint32_t event_type,
                                float norm_x, float norm_y, float pressure);
 
 /**
+ * Release a press made on the ordinary (enigo) mouse path without
+ * synthesizing a click: posts a left mouse up with click state 0 at the
+ * current cursor position. The client sends this when a second finger
+ * turns an in-progress one-finger press into a two-finger gesture
+ * (OpenDisplay's "cancelled" phase): the button state is released, but
+ * AppKit/WebKit do not read the release as a click.
+ */
+void rd_macos_touch_release_cancelled(void);
+
+/**
  * Remote mouse input on the ordinary injection path: hide the system pointer
  * while it is driving the cursor (restored by the same idle timer as touch).
  */

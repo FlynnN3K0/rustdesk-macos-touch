@@ -1472,6 +1472,33 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             }
             _ => {}
         },
+        // MOUSE_TYPE_UP_CANCEL: release a held press without synthesizing a
+        // click. A second finger turned the gesture into a scroll; on macOS
+        // the touch bridge posts the release with click state 0, so the
+        // button goes up but AppKit/WebKit do not read it as a click
+        // (OpenDisplay's "cancelled" phase). Other platforms fall back to a
+        // plain release — the best they can express.
+        MOUSE_TYPE_UP_CANCEL => match buttons {
+            MOUSE_BUTTON_LEFT => {
+                #[cfg(target_os = "macos")]
+                crate::platform::macos_touch::touch_release_cancelled();
+                #[cfg(not(target_os = "macos"))]
+                en.mouse_up(MouseButton::Left);
+            }
+            MOUSE_BUTTON_RIGHT => {
+                en.mouse_up(MouseButton::Right);
+            }
+            MOUSE_BUTTON_WHEEL => {
+                en.mouse_up(MouseButton::Middle);
+            }
+            MOUSE_BUTTON_BACK => {
+                en.mouse_up(MouseButton::Back);
+            }
+            MOUSE_BUTTON_FORWARD => {
+                en.mouse_up(MouseButton::Forward);
+            }
+            _ => {}
+        },
         MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD => {
             #[allow(unused_mut)]
             let mut x = -evt.x;
